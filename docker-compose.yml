@@ -1,0 +1,20 @@
+services:
+  ai-wake-proxy:
+    image: ghcr.io/jdk231/ai-wake-proxy:latest
+    container_name: ai-wake-proxy
+    restart: unless-stopped
+    # Host networking lets the proxy bind :8004, :8188, and :3083 on LAN + Tailscale
+    # AND reach containers across any Docker bridge network (slproxy, chatterbox_default, etc.)
+    # without needing to expose extra host ports on the target containers.
+    network_mode: host
+    environment:
+      - TZ=America/Chicago
+      - CONFIG_PATH=/config/config.yaml
+      - DATA_DIR=/data
+      - DOCKER_HOST=unix:///var/run/docker.sock
+      - DASHBOARD_PORT=3083
+      - LOG_LEVEL=INFO
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /mnt/user/appdata/ai-wake-proxy/config:/config
+      - /mnt/user/appdata/ai-wake-proxy/data:/data

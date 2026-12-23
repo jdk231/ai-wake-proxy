@@ -1,0 +1,70 @@
+# AI Wake Proxy Configuration
+# Auto-starts GPU containers on demand and stops them when idle (0% VRAM).
+
+dashboard:
+  host: 0.0.0.0
+  port: 3083
+
+services:
+  - name: chatterbox
+    display_name: Chatterbox TTS
+    container: chatterbox-tts
+    listen_port: 8004
+    internal_port: 8004
+    idle_timeout_sec: 600        # 10 minutes idle -> docker stop (0% VRAM)
+    wake_timeout_sec: 120
+    stop_timeout_sec: 15
+    health_path: /api/model-info
+    health_json_field: loaded    # Wait until the TTS model is actually loaded in VRAM
+    health_fallback_path: /get_reference_files
+    activity_mode: http
+    # Passive polls from article-to-audio do not reset the idle timer
+    passive_paths:
+      - /get_reference_files
+      - /get_predefined_voices
+      - /api/model-info
+      - /favicon.ico
+    # Served directly from disk cache while sleeping so article-to-audio stays green
+    # and populated with your custom voices without waking the GPU!
+    cache_when_sleeping:
+      - /get_reference_files
+      - /get_predefined_voices
+      - /api/model-info
+    cache_defaults:
+      /get_reference_files: []
+      /get_predefined_voices: []
+      /api/model-info:
+        loaded: false
+        sleeping: true
+    cache_invalidate_on:
+      - POST /upload_reference
+
+  - name: comfyui
+    display_name: ComfyUI
+    container: ComfyUI-Nvidia-Docker
+    listen_port: 8188
+    internal_port: 8188
+    idle_timeout_sec: 900        # 15 minutes idle -> docker stop (0% VRAM)
+    wake_timeout_sec: 120
+    stop_timeout_sec: 15
+    health_path: /system_stats
+    activity_mode: comfyui_queue # Polls /queue; never sleeps mid-generation
+    queue_poll_interval_sec: 15
+    # Prevent forgotten background browser tabs from waking ComfyUI via WS reconnects
+    no_wake_paths:
+      - /ws
+      - /queue
+      - /system_stats
+      - GET /prompt
+      - /history
+      - /history/*
+      - /favicon.ico
+    # Passive polling does not reset the idle timer (only real work + active queue do)
+    passive_paths:
+      - /ws
+      - /queue
+      - /system_stats
+      - GET /prompt
+      - /history
+      - /history/*
+      - /favicon.ico
