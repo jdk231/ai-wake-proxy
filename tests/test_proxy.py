@@ -341,6 +341,16 @@ async def test_comfyui_splash_websocket_queue_guard_and_no_wake_tab(env) -> None
             assert r.status == 503
         async with client.get(f"http://127.0.0.1:{comfy_port}/queue") as r:
             assert r.status == 503
+        # Background ping probes (e.g. Homarr HEAD / or non-browser GET /) do NOT wake ComfyUI
+        async with client.head(f"http://127.0.0.1:{comfy_port}/") as r:
+            assert r.status == 200
+            assert r.headers["X-Wake-Proxy-Ignored"] == "head-probe"
+        async with client.get(
+            f"http://127.0.0.1:{comfy_port}/",
+            headers={"Accept": "*/*", "User-Agent": "Homarr/1.0"},
+        ) as r:
+            assert r.status == 200
+            assert r.headers["X-Wake-Proxy-Ignored"] == "non-browser-root-probe"
         with pytest.raises(aiohttp.WSServerHandshakeError) as exc_info:
             await client.ws_connect(f"ws://127.0.0.1:{comfy_port}/ws?clientId=tab1")
         assert exc_info.value.status == 503

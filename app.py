@@ -313,6 +313,8 @@ class ServiceConfig:
     cache_defaults: dict[str, Any] = field(default_factory=dict)
     cache_invalidate_on: list[str] = field(default_factory=list)
     auto_sleep: bool = True
+    ignore_head_when_sleeping: bool = True
+    ignore_non_browser_root_when_sleeping: bool = True
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> ServiceConfig:
@@ -340,6 +342,10 @@ class ServiceConfig:
             cache_defaults=dict(raw.get("cache_defaults") or {}),
             cache_invalidate_on=[str(x) for x in (raw.get("cache_invalidate_on") or [])],
             auto_sleep=bool(raw.get("auto_sleep", True)),
+            ignore_head_when_sleeping=bool(raw.get("ignore_head_when_sleeping", True)),
+            ignore_non_browser_root_when_sleeping=bool(
+                raw.get("ignore_non_browser_root_when_sleeping", True)
+            ),
         )
 
 
@@ -956,7 +962,20 @@ class ManagedService:
         path = request.path
         method = request.method.upper()
         is_ws = request.headers.get("Upgrade", "").lower() == "websocket"
-        is_passive = matches_rule(method, path, self.cfg.passive_paths)
+        is_browser = is_browser_navigation(request)
+        is_probe = (method == "HEAD" and self.cfg.ignore_head_when_sleeping) or (
+            method == "GET"
+            and path == "/"
+            and not is_browser
+            and not is_ws
+            and self.cfg.ignore_non_browser_root_when_sleeping
+        )
+        is_passive = is_probe or matches_rule(method, path, self.cfg.passive_paths)
+        remote = request.remote or "unknown"
+        ua = (request.headers.get("User-Agent") or "").strip()
+        ua_short = (ua[:40] + "…") if len(ua) > 40 else ua
+        caller_info = f"from {remote}" + (f" · {ua_short}" if ua_short else "")
+        force_wake = request.query.get("wake") == "1"
 
         # 1. Serve cached metadata immediately while sleeping (zero GPU wake!)
         if (
@@ -964,9 +983,39 @@ class ManagedService:
             and not is_ws
             and self.state != "running"
             and path in self.cfg.cache_when_sleeping
-            and request.query.get("wake") != "1"
+            and not force_wake
         ):
             return self._serve_sleeping_cache(path)
+
+        # 1b. Ignore background health/ping probes (e.g., Homarr HEAD / or non-browser GET /)
+        if self.state != "running" and not is_ws and not force_wake:
+            if method == "HEAD" and self.cfg.ignore_head_when_sleeping:
+                return web.Response(
+                    status=200,
+                    headers={
+                        "X-Wake-Proxy-State": self.state,
+                        "X-Wake-Proxy-Ignored": "head-probe",
+                    },
+                )
+            if (
+                method == "GET"
+                and path == "/"
+                and not is_browser
+                and self.cfg.ignore_non_browser_root_when_sleeping
+            ):
+                return web.json_response(
+                    {
+                        "service": self.cfg.name,
+                        "state": self.state,
+                        "sleeping": True,
+                        "hint": "Open in a browser or add ?wake=1 to wake container",
+                    },
+                    status=200,
+                    headers={
+                        "X-Wake-Proxy-State": self.state,
+                        "X-Wake-Proxy-Ignored": "non-browser-root-probe",
+                    },
+                )
 
         # 2. Do NOT wake sleeping containers on background/no-wake paths (e.g. ComfyUI /ws)
         if self.state != "running" and matches_rule(method, path, self.cfg.no_wake_paths):
@@ -980,8 +1029,8 @@ class ManagedService:
             )
 
         # 3. Browser navigation to a sleeping/waking service -> instant splash screen
-        if self.state != "running" and is_browser_navigation(request):
-            self.start_wake_background(reason=f"browser {method} {path}")
+        if self.state != "running" and is_browser:
+            self.start_wake_background(reason=f"browser {method} {path} {caller_info}")
             return web.Response(
                 status=200,
                 text=render_wake_page(self.cfg.display_name, self.cfg.name),
@@ -995,14 +1044,16 @@ class ManagedService:
             if not is_ws:
                 buffered_body = await request.read()
             try:
-                base_url = await self.ensure_awake(reason=f"{method} {path}")
+                base_url = await self.ensure_awake(reason=f"{method} {path} {caller_info}")
             except Exception as exc:
                 return web.json_response(
                     {"error": f"Failed to wake {self.cfg.display_name}: {exc}"},
                     status=503,
                 )
         else:
-            base_url = self.upstream_base or await self.ensure_awake(reason=f"{method} {path}")
+            base_url = self.upstream_base or await self.ensure_awake(
+                reason=f"{method} {path} {caller_info}"
+            )
 
         if not is_passive:
             self.touch_activity()
