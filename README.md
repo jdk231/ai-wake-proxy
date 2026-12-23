@@ -37,3 +37,7 @@ On first boot it automatically creates `/mnt/user/appdata/ai-wake-proxy/config/c
 ### 3. Open the Dashboard
 
 Visit `http://<UNRAID_IP>:3083` (or via Tailscale `http://<TAILSCALE_IP>:3083`) to view status, wake/sleep manually, or trigger a one-time wake of `chatterbox-tts` so its voice list gets cached on disk.
+
+## Security Note
+
+`ai-wake-proxy` mounts `/var/run/docker.sock` with `network_mode: host` and has no built-in authentication on the dashboard (`:3083`) or proxied ports (`:8004`, `:8188`). It is intended strictly for trusted local LAN and private Tailscale networks — **do not expose these ports to the public internet.**
