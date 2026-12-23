@@ -50,7 +50,7 @@ services:
     health_path: /system_stats
     activity_mode: comfyui_queue # Polls /queue; never sleeps mid-generation
     queue_poll_interval_sec: 15
-    # Prevent forgotten background browser tabs from waking ComfyUI via WS reconnects
+    # Prevent forgotten background browser tabs from waking ComfyUI via WS/API polling
     no_wake_paths:
       - /ws
       - /queue
@@ -58,6 +58,16 @@ services:
       - GET /prompt
       - /history
       - /history/*
+      - /api/queue
+      - /api/system_stats
+      - GET /api/prompt
+      - /api/history
+      - /api/history/*
+      - GET /api/userdata
+      - GET /api/userdata/*
+      - GET /api/jobs
+      - GET /api/jobs/*
+      - GET /internal/*
       - /favicon.ico
     # Passive polling does not reset the idle timer (only real work + active queue do)
     passive_paths:
@@ -67,4 +77,14 @@ services:
       - GET /prompt
       - /history
       - /history/*
+      - /api/queue
+      - /api/system_stats
+      - GET /api/prompt
+      - /api/history
+      - /api/history/*
+      - GET /api/userdata
+      - GET /api/userdata/*
+      - GET /api/jobs
+      - GET /api/jobs/*
+      - GET /internal/*
       - /favicon.ico

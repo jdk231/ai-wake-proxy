@@ -75,6 +75,8 @@ class FakeDockerAndBackends:
         uapp.router.add_get("/queue", self._comfy_queue)
         uapp.router.add_get("/prompt", self._comfy_prompt_get)
         uapp.router.add_post("/prompt", self._comfy_prompt_post)
+        uapp.router.add_post("/api/prompt", self._comfy_prompt_post)
+        uapp.router.add_get("/static/app.js", self._comfy_static_304)
         uapp.router.add_get("/ws", self._comfy_ws)
         await self._run_app(uapp, self.comfyui_backend_port)
 
@@ -141,6 +143,7 @@ class FakeDockerAndBackends:
             return web.Response(status=404, text="not found")
         if not c["running"]:
             return web.Response(status=304)
+        await asyncio.sleep(0.15)
         c["running"] = False
         c["stops"] += 1
         if name == "chatterbox-tts":
@@ -209,6 +212,10 @@ class FakeDockerAndBackends:
         self._require_running("ComfyUI-Nvidia-Docker")
         data = await request.json()
         return web.json_response({"prompt_id": "abc-123", "echo": data.get("client_id")})
+
+    async def _comfy_static_304(self, request: web.Request) -> web.Response:
+        self._require_running("ComfyUI-Nvidia-Docker")
+        return web.Response(status=304, headers={"ETag": '"v1"'})
 
     async def _comfy_ws(self, request: web.Request) -> web.WebSocketResponse:
         self._require_running("ComfyUI-Nvidia-Docker")
@@ -336,11 +343,15 @@ async def test_chatterbox_cache_blocking_wake_and_auto_sleep(env) -> None:
 async def test_comfyui_splash_websocket_queue_guard_and_no_wake_tab(env) -> None:
     fake, coord, _, comfy_port, _ = env
     async with aiohttp.ClientSession() as client:
-        # 1. Forgotten tab trying /ws or GET /prompt while sleeping does NOT wake ComfyUI
-        async with client.get(f"http://127.0.0.1:{comfy_port}/prompt") as r:
-            assert r.status == 503
-        async with client.get(f"http://127.0.0.1:{comfy_port}/queue") as r:
-            assert r.status == 503
+        # 1. Forgotten tab trying /ws, GET /prompt, or modern /api/* polling does NOT wake ComfyUI
+        for path in ("/prompt", "/queue", "/api/queue", "/api/prompt", "/api/userdata/settings.json"):
+            async with client.get(f"http://127.0.0.1:{comfy_port}{path}") as r:
+                assert r.status == 503
+        # Asset probes (/favicon.ico, /robots.txt, /apple-touch-icon.png) do NOT wake either
+        for asset in ("/favicon.ico", "/robots.txt", "/apple-touch-icon.png"):
+            async with client.get(f"http://127.0.0.1:{comfy_port}{asset}") as r:
+                assert r.status == 204
+                assert r.headers["X-Wake-Proxy-Ignored"] == "asset-probe"
         # Background ping probes (e.g. Homarr HEAD / or non-browser GET /) do NOT wake ComfyUI
         async with client.head(f"http://127.0.0.1:{comfy_port}/") as r:
             assert r.status == 200
@@ -404,15 +415,34 @@ async def test_comfyui_splash_websocket_queue_guard_and_no_wake_tab(env) -> None
             await asyncio.sleep(0.2)
         assert fake.containers["ComfyUI-Nvidia-Docker"]["running"] is False
 
-        # 7. POST /prompt wakes ComfyUI in blocking mode and returns prompt_id!
+        # 7. POST /api/prompt wakes ComfyUI in blocking mode and returns prompt_id!
         async with client.post(
-            f"http://127.0.0.1:{comfy_port}/prompt",
+            f"http://127.0.0.1:{comfy_port}/api/prompt",
             json={"client_id": "joe42"},
         ) as r:
             assert r.status == 200
             payload = await r.json()
             assert payload == {"prompt_id": "abc-123", "echo": "joe42"}
         assert fake.containers["ComfyUI-Nvidia-Docker"]["starts"] == 2
+
+        # 8. Upstream 304 Not Modified passes through cleanly
+        async with client.get(f"http://127.0.0.1:{comfy_port}/static/app.js") as r:
+            assert r.status == 304
+            assert r.headers["ETag"] == '"v1"'
+
+        # 9. Wake-during-stop race: concurrent stop + POST /prompt completes stop then wakes cleanly
+        comfy_svc = coord.services["comfyui"]
+        stop_task = asyncio.create_task(comfy_svc.sleep_now(reason="dashboard"))
+        await asyncio.sleep(0.03)
+        async with client.post(
+            f"http://127.0.0.1:{comfy_port}/prompt",
+            json={"client_id": "race-test"},
+        ) as r:
+            assert r.status == 200
+            assert (await r.json())["echo"] == "race-test"
+        await stop_task
+        assert fake.containers["ComfyUI-Nvidia-Docker"]["running"] is True
+        assert fake.containers["ComfyUI-Nvidia-Docker"]["starts"] == 3
 
 
 @pytest.mark.asyncio

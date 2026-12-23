@@ -67,6 +67,32 @@ HOP_BY_HOP_HEADERS = frozenset(
     }
 )
 
+BUILTIN_ASSET_PROBES = [
+    "GET /favicon.ico",
+    "GET /robots.txt",
+    "GET /site.webmanifest",
+    "GET /apple-touch-icon*",
+]
+
+COMFYUI_BUILTIN_PASSIVE_PATHS = [
+    "/ws",
+    "/queue",
+    "/system_stats",
+    "GET /prompt",
+    "/history",
+    "/history/*",
+    "/api/queue",
+    "/api/system_stats",
+    "GET /api/prompt",
+    "/api/history",
+    "/api/history/*",
+    "GET /api/userdata",
+    "GET /api/userdata/*",
+    "GET /api/jobs",
+    "GET /api/jobs/*",
+    "GET /internal/*",
+]
+
 
 # ---------------------------------------------------------------------------
 # Path / Method Matching Helpers
@@ -320,6 +346,15 @@ class ServiceConfig:
     def from_dict(cls, raw: dict[str, Any]) -> ServiceConfig:
         name = str(raw["name"]).strip()
         listen_port = int(raw["listen_port"])
+        activity_mode = str(raw.get("activity_mode", "http")).strip().lower()
+        no_wake = [str(x) for x in (raw.get("no_wake_paths") or [])]
+        passive = [str(x) for x in (raw.get("passive_paths") or [])]
+        if activity_mode == "comfyui_queue":
+            for rule in COMFYUI_BUILTIN_PASSIVE_PATHS:
+                if rule not in no_wake:
+                    no_wake.append(rule)
+                if rule not in passive:
+                    passive.append(rule)
         return cls(
             name=name,
             display_name=str(raw.get("display_name") or name),
@@ -334,10 +369,10 @@ class ServiceConfig:
             health_path=str(raw.get("health_path", "/")),
             health_json_field=str(raw.get("health_json_field", "")).strip(),
             health_fallback_path=str(raw.get("health_fallback_path", "")).strip(),
-            activity_mode=str(raw.get("activity_mode", "http")).strip().lower(),
+            activity_mode=activity_mode,
             queue_poll_interval_sec=max(5, int(raw.get("queue_poll_interval_sec", 15))),
-            no_wake_paths=[str(x) for x in (raw.get("no_wake_paths") or [])],
-            passive_paths=[str(x) for x in (raw.get("passive_paths") or [])],
+            no_wake_paths=no_wake,
+            passive_paths=passive,
             cache_when_sleeping=[str(x) for x in (raw.get("cache_when_sleeping") or [])],
             cache_defaults=dict(raw.get("cache_defaults") or {}),
             cache_invalidate_on=[str(x) for x in (raw.get("cache_invalidate_on") or [])],
@@ -402,7 +437,7 @@ services:
     health_path: /system_stats
     activity_mode: comfyui_queue # Polls /queue; never sleeps mid-generation
     queue_poll_interval_sec: 15
-    # Prevent forgotten background browser tabs from waking ComfyUI via WS reconnects
+    # Prevent forgotten background browser tabs from waking ComfyUI via WS/API polling
     no_wake_paths:
       - /ws
       - /queue
@@ -410,6 +445,16 @@ services:
       - GET /prompt
       - /history
       - /history/*
+      - /api/queue
+      - /api/system_stats
+      - GET /api/prompt
+      - /api/history
+      - /api/history/*
+      - GET /api/userdata
+      - GET /api/userdata/*
+      - GET /api/jobs
+      - GET /api/jobs/*
+      - GET /internal/*
       - /favicon.ico
     # Passive polling does not reset the idle timer (only real work + active queue do)
     passive_paths:
@@ -419,6 +464,16 @@ services:
       - GET /prompt
       - /history
       - /history/*
+      - /api/queue
+      - /api/system_stats
+      - GET /api/prompt
+      - /api/history
+      - /api/history/*
+      - GET /api/userdata
+      - GET /api/userdata/*
+      - GET /api/jobs
+      - GET /api/jobs/*
+      - GET /internal/*
       - /favicon.ico
 """
 
@@ -658,33 +713,35 @@ class ManagedService:
                 task.exception()
 
     async def _do_wake(self, reason: str) -> str:
-        self.state = "waking"
-        self.last_error = ""
-        self.wake_started_mono = time.monotonic()
-        self.status_detail = "Inspecting container…"
+        # Wait for any in-progress container stop to finish before inspecting/starting
+        async with self._stop_lock:
+            self.state = "waking"
+            self.last_error = ""
+            self.wake_started_mono = time.monotonic()
+            self.status_detail = "Inspecting container…"
 
-        info = await self.docker.inspect_container(self.cfg.container)
-        if not info.exists:
-            self.state = "missing" if info.status == "missing" else "error"
-            self.last_error = info.error or f"Container '{self.cfg.container}' not found"
-            self.status_detail = self.last_error
-            self.events.add(self.cfg.name, self.last_error, level="error")
-            raise RuntimeError(self.last_error)
-
-        if not info.running:
-            self.status_detail = f"Starting container '{self.cfg.container}'…"
-            self.events.add(
-                self.cfg.name,
-                f"Waking '{self.cfg.container}' (triggered by {reason})",
-            )
-            try:
-                await self.docker.start_container(self.cfg.container)
-            except Exception as exc:
-                self.state = "error"
-                self.last_error = str(exc)
+            info = await self.docker.inspect_container(self.cfg.container)
+            if not info.exists:
+                self.state = "missing" if info.status == "missing" else "error"
+                self.last_error = info.error or f"Container '{self.cfg.container}' not found"
                 self.status_detail = self.last_error
                 self.events.add(self.cfg.name, self.last_error, level="error")
-                raise
+                raise RuntimeError(self.last_error)
+
+            if not info.running:
+                self.status_detail = f"Starting container '{self.cfg.container}'…"
+                self.events.add(
+                    self.cfg.name,
+                    f"Waking '{self.cfg.container}' (triggered by {reason})",
+                )
+                try:
+                    await self.docker.start_container(self.cfg.container)
+                except Exception as exc:
+                    self.state = "error"
+                    self.last_error = str(exc)
+                    self.status_detail = self.last_error
+                    self.events.add(self.cfg.name, self.last_error, level="error")
+                    raise
 
         deadline = time.monotonic() + self.cfg.wake_timeout_sec
         base_url: str | None = self.cfg.upstream_url or None
@@ -736,6 +793,10 @@ class ManagedService:
     async def sleep_now(self, reason: str = "idle") -> bool:
         async with self._stop_lock:
             if self.state in ("sleeping", "stopping", "missing"):
+                return False
+            if reason.startswith("idle") and (
+                self.state == "waking" or self.in_flight_http > 0
+            ):
                 return False
             self.state = "stopping"
             self.status_detail = f"Stopping ({reason})…"
@@ -963,12 +1024,17 @@ class ManagedService:
         method = request.method.upper()
         is_ws = request.headers.get("Upgrade", "").lower() == "websocket"
         is_browser = is_browser_navigation(request)
-        is_probe = (method == "HEAD" and self.cfg.ignore_head_when_sleeping) or (
-            method == "GET"
-            and path == "/"
-            and not is_browser
-            and not is_ws
-            and self.cfg.ignore_non_browser_root_when_sleeping
+        is_asset_probe = not is_ws and matches_rule(method, path, BUILTIN_ASSET_PROBES)
+        is_probe = (
+            is_asset_probe
+            or (method == "HEAD" and self.cfg.ignore_head_when_sleeping)
+            or (
+                method == "GET"
+                and path == "/"
+                and not is_browser
+                and not is_ws
+                and self.cfg.ignore_non_browser_root_when_sleeping
+            )
         )
         is_passive = is_probe or matches_rule(method, path, self.cfg.passive_paths)
         remote = request.remote or "unknown"
@@ -987,8 +1053,16 @@ class ManagedService:
         ):
             return self._serve_sleeping_cache(path)
 
-        # 1b. Ignore background health/ping probes (e.g., Homarr HEAD / or non-browser GET /)
+        # 1b. Ignore background health/ping/asset probes (Homarr pings, favicons, robots.txt)
         if self.state != "running" and not is_ws and not force_wake:
+            if is_asset_probe:
+                return web.Response(
+                    status=204,
+                    headers={
+                        "X-Wake-Proxy-State": self.state,
+                        "X-Wake-Proxy-Ignored": "asset-probe",
+                    },
+                )
             if method == "HEAD" and self.cfg.ignore_head_when_sleeping:
                 return web.Response(
                     status=200,
@@ -1091,7 +1165,8 @@ class ManagedService:
         if buffered_body is None:
             buffered_body = await request.read()
 
-        self.in_flight_http += 1
+        if not is_passive:
+            self.in_flight_http += 1
         try:
             for attempt in range(2):
                 try:
@@ -1105,6 +1180,14 @@ class ManagedService:
                         timeout=aiohttp.ClientTimeout(total=None, sock_connect=15),
                     ) as up_resp:
                         resp_headers = filter_response_headers(up_resp.headers)
+                        if up_resp.status in (204, 304) or request.method.upper() == "HEAD":
+                            out = web.Response(status=up_resp.status)
+                            for k, v in resp_headers:
+                                if up_resp.status in (204, 304) and k.lower() == "content-length":
+                                    continue
+                                out.headers.add(k, v)
+                            return out
+
                         if should_cache and up_resp.status == 200:
                             body = await up_resp.read()
                             # Only cache uncompressed UTF-8/JSON payloads
@@ -1154,8 +1237,8 @@ class ManagedService:
                         status=502,
                     )
         finally:
-            self.in_flight_http = max(0, self.in_flight_http - 1)
             if not is_passive:
+                self.in_flight_http = max(0, self.in_flight_http - 1)
                 self.touch_activity()
 
         return web.Response(status=502, text="Bad Gateway")
